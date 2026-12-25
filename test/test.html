@@ -1,0 +1,43 @@
+<!doctype html><meta charset="utf-8"><title>tests</title><pre id="out">running</pre>
+<script type="module">
+// Plays consoles against src/worker.js with stand-ins for Cloudflare's own classes. Open through a web server:
+//   python3 -m http.server    ->   http://localhost:8000/test/test.html
+class End { constructor() { this.got = []; this.open = true; }
+  serializeAttachment(a) { this.a = structuredClone(a); } deserializeAttachment() { return structuredClone(this.a); }
+  send(m) { if (!this.open) throw Error('closed'); this.peer.got.push(new Uint8Array(m.slice(0))); }
+  close() { this.open = this.peer.open = false; this.closed = true; } }
+globalThis.WebSocketPair = class { constructor() { this[0] = new End(); this[1] = new End(); this[0].peer = this[1]; this[1].peer = this[0]; } };
+const Real = Response;
+globalThis.Response = class { constructor(b, o = {}) { if (o.status === 101) return { status: 101, webSocket: o.webSocket }; return new Real(b, o); } };
+const { default: worker, Room } = await import('../src/worker.js');
+let now = 1e6; Date.now = () => now;
+const rooms = {};
+const env = { ROOMS: { idFromName: n => n, get(n) { return rooms[n] ||= (() => { const list = [], o = new Room({ acceptWebSocket: w => list.push(w), getWebSockets: () => list.filter(w => w.open) }); return o; })(); } } };
+const bytes = (kind, room, number, ...body) => { const b = new Uint8Array(15 + body.length); b.set([...'RYO1'].map(c => c.charCodeAt())); b[4] = kind;
+  b.set([...room.padEnd(6)].map(c => c.charCodeAt()), 5); new DataView(b.buffer).setUint32(11, number); b.set(body, 15); return b; };
+class Console {
+  static async make(room, number) { const c = new Console(); c.room = room; c.number = number;
+    const r = await worker.fetch({ url: 'http://x/room/' + room, headers: new Headers({ Upgrade: 'websocket' }) }, env); c.end = r.webSocket; return c; }
+  send(kind, ...body) { if (this.end.open) rooms[this.room].webSocketMessage(this.end.peer, bytes(kind, this.room, this.number, ...body).buffer); }
+  raw(m) { rooms[this.room].webSocketMessage(this.end.peer, m); }
+  get() { const m = this.end.got.shift(); return m ? [m[4], ...m.slice(15)].join() : null; }
+  join(v = 5) { this.send(1, 0, v); return this.get(); }
+  drop() { this.end.open = this.end.peer.open = false; rooms[this.room].webSocketClose(this.end.peer); } }
+const lines = []; let bad = 0, code = 0;
+const same = (a, b, what) => { if (a !== b) throw Error(`${what}: ${a} instead of ${b}`); };
+const test = async (name, f) => { const room = 'T' + String(++code).padStart(3, '0'); try { await f(room); lines.push('ok    ' + name); } catch (e) { bad++; lines.push('WRONG ' + name + ': ' + e.message); } };
+const two = async r => { const a = await Console.make(r, 1), b = await Console.make(r, 2); same(a.join(), '2,0,1', 'first'); same(b.join(), '2,1,2', 'second'); return [a, b]; };
+
+await test('two players, data both ways', async r => { const [a, b] = await two(r); a.send(3, 7, 8); same(b.get(), '3,7,8', 'b'); b.send(3, 9); same(a.get(), '3,9', 'a'); same(b.get(), null, 'echo'); });
+await test('joining again gives the same place', async r => { const [a] = await two(r); same(a.join(), '2,0,2', 'again'); });
+await test('a third is refused, also another version', async r => { const [a] = await two(r), c = await Console.make(r, 3); same(c.join(), '4,1', 'full'); a.send(5); same(c.join(6), '4,2', 'version'); same(c.join(), '2,0,2', 'free'); });
+await test('a lost connection keeps its place for a minute', async r => { const [a, b] = await two(r); b.drop(); const c = await Console.make(r, 3); same(c.join(), '4,1', 'stranger');
+  const back = await Console.make(r, 2); same(back.join(), '2,1,2', 'back'); a.send(3, 1); same(back.get(), '3,1', 'data'); back.drop(); now += 61000; same(c.join(), '2,1,2', 'after a minute'); });
+await test('a new connection replaces the old one', async r => { const [a, b] = await two(r); const n = await Console.make(r, 1); same(n.join(), '2,0,2', 'new'); same(a.end.open, false, 'old'); b.send(3, 4); same(n.get(), '3,4', 'data'); });
+await test('no data without joining, or under another number', async r => { const [a, b] = await two(r); const c = await Console.make(r, 9); c.send(3, 1); same(a.get(), null, 'a'); a.raw(bytes(3, r, 77, 1).buffer); same(b.get(), null, 'b'); });
+await test('rubbish is ignored', async r => { const a = await Console.make(r, 1); for (const m of ['text', new ArrayBuffer(3), new ArrayBuffer(5000), bytes(1, 'ZZZZ', 1, 0, 5).buffer, bytes(1, r, 1).buffer, bytes(9, r, 1).buffer]) a.raw(m); same(a.get(), null, 'answer'); same(a.join(), '2,0,1', 'join'); });
+await test('too many messages', async r => { const [a, b] = await two(r); for (let i = 0; i < 1000; i++) a.send(3, 1); same(b.end.got.length, 299, 'passed on'); now += 1000; a.send(3, 1); same(b.end.got.length, 300, 'a second later'); });
+await test('web page and wrong addresses', async () => { const f = async (p, h = {}) => (await worker.fetch({ url: 'http://x' + p, headers: new Headers(h) }, env)).status;
+  same(await f('/'), 200, '/'); same(await f('/room/ABCD'), 426, 'no upgrade'); same(await f('/room/ab', { Upgrade: 'websocket' }), 404, 'code'); same(await f('/x'), 404, '/x'); });
+document.title = bad ? 'WRONG' : 'OK'; document.getElementById('out').textContent = lines.join('\n') + `\n${lines.length - bad} of ${lines.length} right`;
+</script>
